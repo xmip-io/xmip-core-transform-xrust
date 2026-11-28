@@ -23,14 +23,17 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use transform::stylesheet::{CompiledStylesheet, StylesheetEngine};
 use url::Url;
-use xrust::item::{Item, Node, SequenceTrait};
+use xrust::item::{Item, Node, Sequence, SequenceTrait};
 use xrust::parser::ParseError;
 use xrust::transform::context::{Context, StaticContextBuilder};
+use xrust::transform::external::External;
 use xrust::trees::smite::RNode;
+use xrust::value::Value;
 use xrust::xdmerror::{Error, ErrorKind};
 
 /// The engine, as a step's `engine` names it: `xrust`.
@@ -86,7 +89,7 @@ impl Compiled {
         let folder = self.folder.clone();
         let base = Url::from_directory_path(&self.folder).ok();
         let style = document(&self.stylesheet).map_err(|failed| failed.to_string())?;
-        xrust::xslt::from_document(style, base, document, move |url| local(&folder, url))
+        xrust::xslt::from_document(style, base, document, move |asked| external(&folder, asked))
             .map_err(|failed| failed.to_string())
     }
 }
@@ -110,7 +113,7 @@ impl CompiledStylesheet for Compiled {
             let mut statics = StaticContextBuilder::new()
                 .message(|_| Ok(()))
                 .parser(|text: &str| document(text))
-                .fetcher(move |url: &Url| local(&folder, url))
+                .external(move |asked: &External| external(&folder, asked))
                 .build();
             let sequence = context
                 .evaluate(&mut statics)
@@ -141,6 +144,24 @@ fn document(text: &str) -> Result<RNode, Error> {
     Ok(document)
 }
 
+/// What a stylesheet asks for outside itself: the document an `xsl:include`,
+/// `xsl:import` or `document()` names, parsed, or the text `unparsed-text()`
+/// names, each read from `folder` or below it alone; anything else it can
+/// ask for, an environment variable or a collection among them, is refused
+/// in words.
+fn external(folder: &Path, asked: &External) -> Result<Sequence<RNode>, Error> {
+    match asked {
+        External::Doc(url) => Ok(vec![Item::Node(document(&local(folder, url)?)?)]),
+        External::UnparsedText(url) => {
+            Ok(vec![Item::Value(Rc::new(Value::from(local(folder, url)?)))])
+        }
+        other => Err(Error::new(
+            ErrorKind::Unknown,
+            format!("{other:?} is not read: a stylesheet reads files beside it alone"),
+        )),
+    }
+}
+
 /// The text a stylesheet names at `url`, read from `folder` or below it
 /// alone; any other address is refused, never fetched.
 fn local(folder: &Path, url: &Url) -> Result<String, Error> {
@@ -166,16 +187,14 @@ fn local(folder: &Path, url: &Url) -> Result<String, Error> {
 mod tests {
     use super::*;
 
-    const STYLESHEET: &str = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
-<xsl:template match='/'><Invoice><xsl:apply-templates select='Order/Id'/></Invoice></xsl:template>\
+    use file::temporary::Folder;
+
+    const STYLESHEET: &str = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+<xsl:template match='/'><Invoice><xsl:apply-templates select='Order/Id'/></Invoice>\
+</xsl:template>\
 <xsl:template match='Id'><Number><xsl:value-of select='.'/></Number></xsl:template>\
 </xsl:stylesheet>";
-
-    fn folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("xmip-xrust-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).expect("a folder");
-        folder
-    }
 
     fn applied(compiled: &dyn CompiledStylesheet, document: &str) -> Result<String, String> {
         let mut written = Vec::new();
@@ -185,7 +204,8 @@ mod tests {
 
     #[test]
     fn a_stylesheet_compiles_once_and_transforms_on_any_thread() {
-        let place = folder("apply").join("invoice.xsl");
+        let folder = Folder::new("xrust-apply");
+        let place = folder.join("invoice.xsl");
         let compiled = Xrust.compile(STYLESHEET, &place).expect("compiles");
         assert_eq!(
             applied(&*compiled, "<Order><Id>A-1</Id></Order>").expect("applies"),
@@ -205,8 +225,10 @@ mod tests {
 
     #[test]
     fn a_remote_include_is_refused_without_a_network_attempt() {
-        let place = folder("remote").join("remote.xsl");
-        let remote = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+        let folder = Folder::new("xrust-remote");
+        let place = folder.join("remote.xsl");
+        let remote = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
 <xsl:include href='https://example.test/common.xsl'/></xsl:stylesheet>";
         let refused = Xrust.compile(remote, &place).err().expect("refused");
         assert!(
@@ -216,11 +238,13 @@ mod tests {
         // A file that is there, beside the stylesheet's folder and not in it:
         // `file:///` names no file on Windows, which has no root without a
         // drive, and would be refused before the folder is asked.
-        let inside = folder("inside").canonicalize().expect("canonical");
-        let beside = folder("beside").join("common.xsl");
-        std::fs::write(&beside, STYLESHEET).expect("written");
-        let outside = Url::from_file_path(&beside).expect("a url");
-        let refused = local(&inside, &outside).expect_err("refused").to_string();
+        let inside = Folder::new("xrust-inside");
+        let beside = Folder::new("xrust-beside");
+        let common = beside.join("common.xsl");
+        std::fs::write(&common, STYLESHEET).expect("written");
+        let outside = Url::from_file_path(&common).expect("a url");
+        let within = inside.canonicalize().expect("canonical");
+        let refused = local(&within, &outside).expect_err("refused").to_string();
         assert!(
             refused.contains("outside the stylesheet's folder"),
             "{refused}"
