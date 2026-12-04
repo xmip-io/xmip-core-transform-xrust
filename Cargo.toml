@@ -3,7 +3,7 @@ name = "xmip-core-transform-xrust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transform-xrust"
+repository = "https://github.com/xmip-io/xmip-core-transform-xrust"
 description = "The xrust XSLT engine: XSLT 1.0, a stylesheet compiled once per thread, includes read from beside it and never over a network. A xmip-core-transform technology."
 publish.workspace = true
 

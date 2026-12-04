@@ -1,7 +1,7 @@
 # xmip-core-transform-xrust
 
 The xrust XSLT engine, a technology of
-[xmip-core-transform](https://github.com/IlleNilsson/xmip-core-transform):
+[xmip-core-transform](https://github.com/xmip-io/xmip-core-transform):
 an engine the Stylesheet unit could choose by a step's `engine = "xrust"`.
 `xrust` (Apache-2.0) implements XSLT 1.0 over the XDM 3.1 data model, so a
 step needing a later version through it is refused when it is opened. Its
