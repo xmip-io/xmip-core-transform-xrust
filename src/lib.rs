@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use transform::TransformError;
 use transform::stylesheet::{CompiledStylesheet, StylesheetEngine};
 use url::Url;
 use xrust::item::{Item, Node, Sequence, SequenceTrait};
@@ -37,6 +38,7 @@ use xrust::value::Value;
 use xrust::xdmerror::{Error, ErrorKind};
 
 /// The engine, as a step's `engine` names it: `xrust`.
+#[derive(Debug)]
 pub struct Xrust;
 
 impl StylesheetEngine for Xrust {
@@ -52,12 +54,17 @@ impl StylesheetEngine for Xrust {
         &self,
         stylesheet: &str,
         place: &Path,
-    ) -> Result<Box<dyn CompiledStylesheet>, String> {
+    ) -> Result<Box<dyn CompiledStylesheet>, TransformError> {
+        // A file named alone has the empty path for its parent, which is
+        // the working folder as much as no parent is.
         let folder = place
             .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or(Path::new("."))
             .canonicalize()
-            .map_err(|failed| format!("the stylesheet's folder cannot be read: {failed}"))?;
+            .map_err(|failed| {
+                TransformError::new(format!("the stylesheet's folder cannot be read: {failed}"))
+            })?;
         let compiled = Compiled {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             stylesheet: stylesheet.to_string(),
@@ -85,23 +92,28 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn context(&self) -> Result<Context<RNode>, String> {
-        let folder = self.folder.clone();
+    fn context(&self) -> Result<Context<RNode>, TransformError> {
         let base = Url::from_directory_path(&self.folder).ok();
-        let style = document(&self.stylesheet).map_err(|failed| failed.to_string())?;
-        xrust::xslt::from_document(style, base, document, move |asked| external(&folder, asked))
-            .map_err(|failed| failed.to_string())
+        let style = document(&self.stylesheet).map_err(|failed| refused(&failed))?;
+        xrust::xslt::from_document(style, base, document, |asked| external(&self.folder, asked))
+            .map_err(|failed| refused(&failed))
     }
 }
 
+/// What xrust refused, in its own words.
+fn refused(failed: &Error) -> TransformError {
+    TransformError::new(failed.to_string())
+}
+
 impl CompiledStylesheet for Compiled {
-    fn apply(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), String> {
+    fn apply(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), TransformError> {
         let mut source = String::new();
-        input
-            .read_to_string(&mut source)
-            .map_err(|failed| format!("the document is not UTF-8 text: {failed}"))?;
-        let source = document(&source).map_err(|failed| format!("the document: {failed}"))?;
-        let written = COMPILED.with(|compiled| -> Result<String, String> {
+        input.read_to_string(&mut source).map_err(|failed| {
+            TransformError::new(format!("the document is not UTF-8 text: {failed}"))
+        })?;
+        let source = document(&source)
+            .map_err(|failed| TransformError::new(format!("the document: {failed}")))?;
+        let written = COMPILED.with(|compiled| -> Result<String, TransformError> {
             let mut compiled = compiled.borrow_mut();
             let context = match compiled.entry(self.id) {
                 Entry::Occupied(found) => found.into_mut(),
@@ -109,21 +121,22 @@ impl CompiledStylesheet for Compiled {
             };
             context.context(vec![Item::Node(source)], 0);
             context.result_document(RNode::new_document());
-            let folder = self.folder.clone();
             let mut statics = StaticContextBuilder::new()
                 .message(|_| Ok(()))
                 .parser(|text: &str| document(text))
-                .external(move |asked: &External| external(&folder, asked))
+                .external(|asked: &External| external(&self.folder, asked))
                 .build();
             let sequence = context
                 .evaluate(&mut statics)
-                .map_err(|failed| failed.to_string())?;
+                .map_err(|failed| refused(&failed))?;
             Ok(sequence.to_xml())
         })?;
         output
             .write_all(written.as_bytes())
             .and_then(|()| output.flush())
-            .map_err(|failed| format!("the result could not be written: {failed}"))
+            .map_err(|failed| {
+                TransformError::new(format!("the result could not be written: {failed}"))
+            })
     }
 }
 
@@ -196,28 +209,34 @@ xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
 <xsl:template match='Id'><Number><xsl:value-of select='.'/></Number></xsl:template>\
 </xsl:stylesheet>";
 
-    fn applied(compiled: &dyn CompiledStylesheet, document: &str) -> Result<String, String> {
+    fn applied(
+        compiled: &dyn CompiledStylesheet,
+        document: &str,
+    ) -> Result<String, TransformError> {
         let mut written = Vec::new();
         compiled.apply(&mut document.as_bytes(), &mut written)?;
-        Ok(String::from_utf8_lossy(&written).into_owned())
+        Ok(String::from_utf8_lossy_owned(written))
     }
 
     #[test]
     fn a_stylesheet_compiles_once_and_transforms_on_any_thread() {
         let folder = Folder::new("xrust-apply");
         let place = folder.join("invoice.xsl");
-        let compiled = Xrust.compile(STYLESHEET, &place).expect("compiles");
+        let compiled = Xrust
+            .compile(STYLESHEET, &place)
+            .expect("the stylesheet should compile");
         assert_eq!(
-            applied(&*compiled, "<Order><Id>A-1</Id></Order>").expect("applies"),
+            applied(&*compiled, "<Order><Id>A-1</Id></Order>")
+                .expect("the stylesheet should apply"),
             "<Invoice><Number>A-1</Number></Invoice>"
         );
         let compiled: std::sync::Arc<dyn CompiledStylesheet> = compiled.into();
         let elsewhere = std::sync::Arc::clone(&compiled);
         let other = std::thread::spawn(move || applied(&*elsewhere, "<Order><Id>B-2</Id></Order>"))
             .join()
-            .expect("the other thread");
+            .expect("the other thread should not panic");
         assert_eq!(
-            other.expect("applies"),
+            other.expect("the stylesheet should apply on another thread"),
             "<Invoice><Number>B-2</Number></Invoice>"
         );
         assert!(applied(&*compiled, "<Order>").is_err());
@@ -230,7 +249,11 @@ xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         let remote = "<xsl:stylesheet version='1.0' \
 xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
 <xsl:include href='https://example.test/common.xsl'/></xsl:stylesheet>";
-        let refused = Xrust.compile(remote, &place).err().expect("refused");
+        let refused = Xrust
+            .compile(remote, &place)
+            .err()
+            .expect("a remote include should be refused")
+            .message;
         assert!(
             refused.contains("fetches nothing over a network"),
             "{refused}"
@@ -241,10 +264,14 @@ xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         let inside = Folder::new("xrust-inside");
         let beside = Folder::new("xrust-beside");
         let common = beside.join("common.xsl");
-        std::fs::write(&common, STYLESHEET).expect("written");
-        let outside = Url::from_file_path(&common).expect("a url");
-        let within = inside.canonicalize().expect("canonical");
-        let refused = local(&within, &outside).expect_err("refused").to_string();
+        std::fs::write(&common, STYLESHEET).expect("the stylesheet should be written beside");
+        let outside = Url::from_file_path(&common).expect("a file's path should be a URL");
+        let within = inside
+            .canonicalize()
+            .expect("the folder should have a canonical path");
+        let refused = local(&within, &outside)
+            .expect_err("a file outside the folder should be refused")
+            .to_string();
         assert!(
             refused.contains("outside the stylesheet's folder"),
             "{refused}"
