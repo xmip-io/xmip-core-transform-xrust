@@ -14,6 +14,7 @@ path = "src/lib.rs"
 # A Technology depends on its parent Capability (repository-model.md): the
 # engine trait it implements is transform's.
 transform = { workspace = true }
+codec = { workspace = true }
 # XSLT and XPath in Rust, Apache-2.0; it reads nothing itself and asks its
 # caller for every document (ADR-0045).
 xrust = "2.4"

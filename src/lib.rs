@@ -162,6 +162,11 @@ impl CompiledStylesheet for Compiled {
 
 /// `text` parsed as an XML document.
 fn document(text: &str) -> Result<RNode, Error> {
+    // Bound nesting before entering the recursive parser, including
+    // stylesheets and included documents. The codec keeps only open tags.
+    codec::xml::well_formed(text.as_bytes())
+        .map_err(|why| Error::new(ErrorKind::Unknown, why.to_string()))?
+        .map_err(|why| Error::new(ErrorKind::Unknown, why.to_string()))?;
     let document = RNode::new_document();
     xrust::parser::xml::parse(
         Rc::clone(&document),
@@ -221,6 +226,13 @@ mod tests {
     use super::*;
 
     use file::temporary::Folder;
+
+    #[test]
+    fn excessive_nesting_is_refused_before_recursive_parsing() {
+        let levels = codec::depth::MAX_DEPTH + 1;
+        let xml = format!("{}{}", "<n>".repeat(levels), "</n>".repeat(levels));
+        assert!(document(&xml).is_err());
+    }
 
     const STYLESHEET: &str = "<xsl:stylesheet version='1.0' \
 xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
