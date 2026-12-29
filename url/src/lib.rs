@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use codec::percent;
+use codec::uri::{Parts, resolved};
 
 /// An absolute address: a scheme, and what it says after it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,107 +47,37 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// An address's components, RFC 3986 appendix B: each as it is written,
-/// without the character that marks it.
-#[derive(Clone, Copy)]
-struct Parts<'a> {
-    scheme: Option<&'a str>,
-    authority: Option<&'a str>,
-    path: &'a str,
-    query: Option<&'a str>,
-    fragment: Option<&'a str>,
-}
-
-impl<'a> Parts<'a> {
-    fn of(text: &'a str) -> Self {
-        let cut = |text: &'a str, at: char| {
-            text.split_once(at)
-                .map_or((text, None), |(before, after)| (before, Some(after)))
-        };
-        let (rest, fragment) = cut(text, '#');
-        let (rest, query) = cut(rest, '?');
-        let (scheme, rest) = match rest.split_once(':') {
-            Some((scheme, after)) if names_a_scheme(scheme) => (Some(scheme), after),
-            _ => (None, rest),
-        };
-        let (authority, path) = rest.strip_prefix("//").map_or((None, rest), |after| {
-            let end = after.find('/').unwrap_or(after.len());
-            let (authority, path) = after.split_at(end);
-            (Some(authority), path)
-        });
-        Self {
-            scheme,
-            authority,
-            path,
-            query,
-            fragment,
+/// The address the parts of one are, written one way: the scheme and the host in
+/// lower case, `.` and `..` resolved, and what a URI does not carry as
+/// it is as `%XX`.
+fn written(parts: Parts<'_>, scheme: &str) -> Url {
+    let plain = |byte: u8| byte.is_ascii_graphic() && !b"\"<>`{}\\^|".contains(&byte);
+    let mut url = scheme.to_ascii_lowercase();
+    url.push(':');
+    if let Some(authority) = parts.authority {
+        url.push_str("//");
+        let (user, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+        if user.len() < authority.len() && !user.is_empty() {
+            url.push_str(&percent::encode_keeping(user, plain));
+            url.push('@');
+        }
+        let host = host.to_ascii_lowercase();
+        url.push_str(&percent::encode_keeping(&host, plain));
+    }
+    let rooted = parts.authority.is_some() || parts.path.starts_with('/');
+    if rooted {
+        let path = resolved(parts.path);
+        url.push_str(&percent::encode_keeping(&path, plain));
+    } else {
+        url.push_str(&percent::encode_keeping(parts.path, plain));
+    }
+    for (mark, part) in [('?', parts.query), ('#', parts.fragment)] {
+        if let Some(part) = part {
+            url.push(mark);
+            url.push_str(&percent::encode_keeping(part, plain));
         }
     }
-
-    /// The address these are, written one way: the scheme and the host in
-    /// lower case, `.` and `..` resolved, and what a URI does not carry as
-    /// it is as `%XX`.
-    fn written(self, scheme: &str) -> Url {
-        let plain = |byte: u8| byte.is_ascii_graphic() && !b"\"<>`{}\\^|".contains(&byte);
-        let mut url = scheme.to_ascii_lowercase();
-        url.push(':');
-        if let Some(authority) = self.authority {
-            url.push_str("//");
-            let (user, host) = authority.rsplit_once('@').unwrap_or(("", authority));
-            if user.len() < authority.len() && !user.is_empty() {
-                url.push_str(&percent::encode_keeping(user, plain));
-                url.push('@');
-            }
-            let host = host.to_ascii_lowercase();
-            url.push_str(&percent::encode_keeping(&host, plain));
-        }
-        let rooted = self.authority.is_some() || self.path.starts_with('/');
-        if rooted {
-            let path = resolved(self.path);
-            url.push_str(&percent::encode_keeping(&path, plain));
-        } else {
-            url.push_str(&percent::encode_keeping(self.path, plain));
-        }
-        for (mark, part) in [('?', self.query), ('#', self.fragment)] {
-            if let Some(part) = part {
-                url.push(mark);
-                url.push_str(&percent::encode_keeping(part, plain));
-            }
-        }
-        Url(url)
-    }
-}
-
-fn names_a_scheme(text: &str) -> bool {
-    text.starts_with(|first: char| first.is_ascii_alphabetic())
-        && text
-            .chars()
-            .all(|next| next.is_ascii_alphanumeric() || "+-.".contains(next))
-}
-
-/// A rooted path with its `.` and `..` segments taken, RFC 3986 section
-/// 5.2.4; one with nothing in it is the root.
-fn resolved(path: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
-    while let Some(segment) = segments.next() {
-        let last = segments.peek().is_none();
-        match segment {
-            "." | "%2e" | "%2E" => {}
-            ".." => {
-                kept.pop();
-            }
-            segment => {
-                kept.push(segment);
-                continue;
-            }
-        }
-        // A path that ends in one of them ends in the folder it is.
-        if last {
-            kept.push("");
-        }
-    }
-    format!("/{}", kept.join("/"))
+    Url(url)
 }
 
 impl Url {
@@ -158,7 +89,7 @@ impl Url {
         let text = text.trim_matches(|end: char| end.is_ascii_whitespace());
         let parts = Parts::of(text);
         let scheme = parts.scheme.ok_or(ParseError::RelativeUrlWithoutBase)?;
-        Ok(parts.written(scheme))
+        Ok(written(parts, scheme))
     }
 
     /// The address `reference` names from this one, RFC 3986 section 5.2:
@@ -170,12 +101,12 @@ impl Url {
         let reference = reference.trim_matches(|end: char| end.is_ascii_whitespace());
         let asked = Parts::of(reference);
         if let Some(scheme) = asked.scheme {
-            return Ok(asked.written(scheme));
+            return Ok(written(asked, scheme));
         }
         let base = Parts::of(&self.0);
         let scheme = self.scheme();
         if asked.authority.is_some() {
-            return Ok(asked.written(scheme));
+            return Ok(written(asked, scheme));
         }
         let rooted = base.authority.is_some() || base.path.starts_with('/');
         let within = asked.path.is_empty() && asked.query.is_none();
@@ -201,7 +132,7 @@ impl Url {
             query,
             fragment: asked.fragment,
         };
-        Ok(joined.written(scheme))
+        Ok(written(joined, scheme))
     }
 
     /// Its scheme, in lower case.
@@ -284,23 +215,23 @@ impl Url {
 /// The address of the absolute path `text`, as Windows writes a path or as
 /// every other system does.
 fn of_path(text: &str, windows: bool) -> Url {
-    let written = |authority, path: &str| {
+    let named = |authority, path: &str| {
         // What a path holds is a name, never an escape, a query or a
         // fragment.
         let path = percent::encode_keeping(path, |byte| {
             byte.is_ascii_graphic() && !b"%?#".contains(&byte)
         });
-        Parts {
+        let parts = Parts {
             scheme: None,
             authority: Some(authority),
             path: &path,
             query: None,
             fragment: None,
-        }
-        .written("file")
+        };
+        written(parts, "file")
     };
     if !windows {
-        return written("", text);
+        return named("", text);
     }
     let text = text.replace('\\', "/");
     let share = text.strip_prefix("//?/UNC/").or_else(|| {
@@ -310,9 +241,9 @@ fn of_path(text: &str, windows: bool) -> Url {
     if let Some(share) = share {
         let end = share.find('/').unwrap_or(share.len());
         let (host, path) = share.split_at(end);
-        return written(host, path);
+        return named(host, path);
     }
-    written(
+    named(
         "",
         &format!("/{}", text.strip_prefix("//?/").unwrap_or(&text)),
     )
