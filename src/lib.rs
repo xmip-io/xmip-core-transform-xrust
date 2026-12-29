@@ -21,6 +21,11 @@
 //! folder and below alone, and refuses every other address — `http:`,
 //! `https:` and anything not a file there — in words, before anything is
 //! read.
+//!
+//! What a stylesheet's `xsl:output` asks for is this engine's to keep:
+//! `xrust` reads the element and writes XML whatever it says. Text is
+//! written as its characters alone, unescaped; `written.rs` holds it, and
+//! `written_text.rs` what `xrust` would lose of an `xsl:text`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,6 +46,9 @@ use xrust::transform::external::External;
 use xrust::trees::smite::RNode;
 use xrust::value::Value;
 use xrust::xdmerror::{Error, ErrorKind};
+
+mod written;
+mod written_text;
 
 /// The engine, as a step's `engine` names it: `xrust`.
 #[derive(Debug)]
@@ -95,6 +103,8 @@ thread_local! {
 struct Compilation {
     held: Weak<()>,
     context: Context<RNode>,
+    /// Whether the stylesheet's result is text (`xsl:output`).
+    text: bool,
 }
 
 /// A stylesheet, compiled once on each thread that applies it.
@@ -108,11 +118,19 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn context(&self) -> Result<Context<RNode>, TransformError> {
+    /// The stylesheet compiled, and whether its result is text.
+    fn context(&self) -> Result<(Context<RNode>, bool), TransformError> {
         let base = Url::from_directory_path(&self.folder).ok();
-        let style = document(&self.stylesheet).map_err(|failed| refused(&failed))?;
-        xrust::xslt::from_document(style, base, document, |asked| external(&self.folder, asked))
-            .map_err(|failed| refused(&failed))
+        let style = stylesheet(&self.stylesheet).map_err(|failed| refused(&failed))?;
+        // `xrust` puts what is included and imported into this same tree,
+        // where the output they name is read once it has compiled.
+        let whole = Rc::clone(&style);
+        let context = xrust::xslt::from_document(style, base, stylesheet, |asked| match asked {
+            External::Doc(url) => Ok(vec![Item::Node(stylesheet(&local(&self.folder, url)?)?)]),
+            other => external(&self.folder, other),
+        })
+        .map_err(|failed| refused(&failed))?;
+        Ok((context, written::is_text(&whole)))
     }
 }
 
@@ -132,12 +150,16 @@ impl CompiledStylesheet for Compiled {
         let written = COMPILED.with_borrow_mut(|compiled| -> Result<String, TransformError> {
             // The compilations of stylesheets their steps let go are let go.
             compiled.retain(|_, compilation| compilation.held.strong_count() > 0);
-            let Compilation { context, .. } = match compiled.entry(self.id) {
+            let Compilation { context, text, .. } = match compiled.entry(self.id) {
                 Entry::Occupied(found) => found.into_mut(),
-                Entry::Vacant(vacant) => vacant.insert(Compilation {
-                    held: Arc::downgrade(&self.held),
-                    context: self.context()?,
-                }),
+                Entry::Vacant(vacant) => {
+                    let (context, text) = self.context()?;
+                    vacant.insert(Compilation {
+                        held: Arc::downgrade(&self.held),
+                        context,
+                        text,
+                    })
+                }
             };
             context.context(vec![Item::Node(source)], 0);
             context.result_document(RNode::new_document());
@@ -149,7 +171,11 @@ impl CompiledStylesheet for Compiled {
             let sequence = context
                 .evaluate(&mut statics)
                 .map_err(|failed| refused(&failed))?;
-            Ok(sequence.to_xml())
+            Ok(if *text {
+                written::text(&sequence)
+            } else {
+                sequence.to_xml()
+            })
         })?;
         output
             .write_all(written.as_bytes())
@@ -158,6 +184,13 @@ impl CompiledStylesheet for Compiled {
                 TransformError::new(format!("the result could not be written: {failed}"))
             })
     }
+}
+
+/// `text` parsed as a stylesheet, each `xsl:text` of it as `xrust` keeps it.
+fn stylesheet(text: &str) -> Result<RNode, Error> {
+    let style = document(text)?;
+    written_text::kept(&style)?;
+    Ok(style)
 }
 
 /// `text` parsed as an XML document.
@@ -328,6 +361,107 @@ xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
         assert!(
             refused.contains("outside the stylesheet's folder"),
             "{refused}"
+        );
+    }
+
+    /// Each order's lines as CSV, by a stylesheet whose output is text.
+    const TEXT: &str = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+<xsl:output method='text'/>\
+<xsl:template match='/'><xsl:text>Id;Name&#10;</xsl:text>\
+<xsl:apply-templates select='Order/Line'/></xsl:template>\
+<xsl:template match='Line'><xsl:value-of select='Id'/><xsl:text>;</xsl:text>\
+<xsl:value-of select='Name'/><xsl:text>&#10;</xsl:text></xsl:template>\
+</xsl:stylesheet>";
+
+    #[test]
+    fn a_stylesheet_whose_output_is_text_writes_its_characters_as_they_are() {
+        let folder = Folder::new("xrust-text");
+        let compiled = Xrust
+            .compile(TEXT, &folder.join("lines.xsl"))
+            .expect("the stylesheet should compile");
+        let order = "<Order><Line><Id>1</Id><Name>Nuts &amp; \"bolts\"</Name></Line>\
+<Line><Id>2</Id><Name>&lt; 5 mm, Åke's</Name></Line></Order>";
+        for _ in 0..2 {
+            assert_eq!(
+                applied(&*compiled, order).expect("the stylesheet should apply"),
+                "Id;Name\n1;Nuts & \"bolts\"\n2;< 5 mm, Åke's\n"
+            );
+        }
+    }
+
+    #[test]
+    fn text_output_keeps_the_text_alone_of_what_a_template_builds() {
+        let folder = Folder::new("xrust-text-alone");
+        let built = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+<xsl:output method='text'/>\
+<xsl:template match='/'><xsl:comment>outside</xsl:comment>\
+<Row kind='a'><xsl:comment>inside</xsl:comment><Id><xsl:value-of select='Order/Id'/></Id>\
+<xsl:processing-instruction name='p'>told</xsl:processing-instruction></Row>\
+</xsl:template></xsl:stylesheet>";
+        let compiled = Xrust
+            .compile(built, &folder.join("row.xsl"))
+            .expect("the stylesheet should compile");
+        assert_eq!(
+            applied(&*compiled, "<Order><Id>A&amp;1</Id></Order>")
+                .expect("the stylesheet should apply"),
+            "A&1"
+        );
+    }
+
+    #[test]
+    fn an_output_of_xml_named_or_not_is_escaped() {
+        let folder = Folder::new("xrust-xml");
+        for output in ["", "<xsl:output method='xml'/>"] {
+            let stylesheet =
+                STYLESHEET.replacen("<xsl:template", &format!("{output}<xsl:template"), 1);
+            let compiled = Xrust
+                .compile(&stylesheet, &folder.join("invoice.xsl"))
+                .expect("the stylesheet should compile");
+            assert_eq!(
+                applied(&*compiled, "<Order><Id>A&amp;1</Id></Order>")
+                    .expect("the stylesheet should apply"),
+                "<Invoice><Number>A&amp;1</Number></Invoice>"
+            );
+        }
+    }
+
+    #[test]
+    fn text_output_named_in_an_included_stylesheet_is_text() {
+        let folder = Folder::new("xrust-text-included");
+        let common = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:output method='text'/>\
+</xsl:stylesheet>";
+        std::fs::write(folder.join("common.xsl"), common).expect("the include should be written");
+        let including = STYLESHEET.replacen(
+            "<xsl:template",
+            "<xsl:include href='common.xsl'/><xsl:template",
+            1,
+        );
+        let compiled = Xrust
+            .compile(&including, &folder.join("invoice.xsl"))
+            .expect("the stylesheet should compile");
+        assert_eq!(
+            applied(&*compiled, "<Order><Id>A&amp;1</Id></Order>")
+                .expect("the stylesheet should apply"),
+            "A&1"
+        );
+    }
+
+    #[test]
+    fn a_text_of_xml_output_keeps_its_blanks_and_is_escaped_once() {
+        let folder = Folder::new("xrust-xml-text");
+        let spaced = "<xsl:stylesheet version='1.0' \
+xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+<xsl:template match='/'><Name><xsl:value-of select='Order/Id'/><xsl:text> </xsl:text>\
+<xsl:text>it's &amp; \"so\"</xsl:text><xsl:text/></Name></xsl:template></xsl:stylesheet>";
+        let compiled = Xrust
+            .compile(spaced, &folder.join("name.xsl"))
+            .expect("the stylesheet should compile");
+        assert_eq!(
+            applied(&*compiled, "<Order><Id>A</Id></Order>").expect("the stylesheet should apply"),
+            "<Name>A it&apos;s &amp; &quot;so&quot;</Name>"
         );
     }
 }

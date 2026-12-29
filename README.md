@@ -15,6 +15,15 @@ names; this engine answers from the stylesheet's own folder and below
 alone, and refuses `http:`, `https:` and every other address in words,
 before anything is read.
 
+## Its output
+
+`xsl:output method="text"` writes the characters of the result's text nodes
+and nothing else, unescaped (`src/written.rs`), so a stylesheet writes CSV
+(comma-separated values) or any other text; the last `method` named counts, an
+included stylesheet's among them. Every other result is written as XML,
+`method="html"` too. An `xsl:text` keeps its white space and is escaped once
+(`src/written_text.rs`), which `xrust` 2.5 alone does not do.
+
 ## Its addresses
 
 `xrust` depends on `url`, whose `Url::socket_addrs` looks a host name up

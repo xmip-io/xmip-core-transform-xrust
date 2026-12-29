@@ -18,6 +18,8 @@ codec = { workspace = true }
 # XSLT and XPath in Rust, Apache-2.0; it reads nothing itself and asks its
 # caller for every document (ADR-0045).
 xrust = "2.4"
+# The names of a stylesheet's elements, as xrust's own trees hold them.
+qualname = "0.0.3"
 # The addresses xrust asks for, read as URLs to be refused or answered
 # from the stylesheet's folder: the crate beside this one (`url/`), which
 # the estate's root puts in place of the registry's of that name, whose
