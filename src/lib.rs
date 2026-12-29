@@ -212,7 +212,7 @@ fn local(folder: &Path, url: &Url) -> Result<String, Error> {
     }
     let path = url
         .to_file_path()
-        .map_err(|()| refused("names no file"))?
+        .map_err(|_no_file| refused("names no file"))?
         .canonicalize()
         .map_err(|failed| refused(&format!("names no file there is: {failed}")))?;
     if !path.starts_with(folder) {

@@ -1,0 +1,20 @@
+[package]
+# The name and the version the `[patch]` of the estate's root replaces the
+# registry's crate by: `xrust` asks for `url` 2.5.
+name = "url"
+version = "2.5.7"
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/xmip-io/xmip-core-transform-xrust"
+description = "Addresses as the xrust XSLT engine names documents by them (RFC 3986): read, joined, and a file's path written as one. It looks no name up and reaches no network."
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# `%XX`, read and written: the estate's one place for it.
+codec = { workspace = true }
+
+[lints]
+workspace = true
